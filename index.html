@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Sort XLSX by Domain List</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body { font-family: Arial, sans-serif; margin: 40px; background: #f9f9f9; color: #111; }
+h2 { margin-bottom: 12px; }
+textarea {
+    width: 100%; min-height: 160px; resize: vertical;
+    padding: 10px; font-size: 16px; border: 1px solid #ddd; border-radius: 8px; background:#fff;
+}
+input[type=file] { margin-top: 10px; }
+button {
+    padding: 10px 16px; font-size: 16px; cursor: pointer;
+    border: 1px solid #ddd; border-radius: 999px; background:#fff; margin-top: 10px;
+}
+button:hover { background: #f1f1f3; }
+pre {
+    background: #f0f2f5; padding: 10px; border-radius: 8px;
+    white-space: pre-wrap; min-height: 120px;
+}
+label { display:block; margin-top: 10px; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body>
+
+<h2>Sort XLSX by Domain List</h2>
+
+<label>Paste Domain List (one per line):</label>
+<textarea id="domainList" placeholder="example.com
+mysite.org
+anotherdomain.net"></textarea>
+
+<label>Upload XLSX File:</label>
+<input type="file" id="fileInput" accept=".xlsx, .xls">
+
+<label>
+  <input type="checkbox" id="separatorCheck"> Insert separator row between matched and unmatched
+</label>
+
+<br>
+<button onclick="processFile()">Process & Sort</button>
+
+<h3>Log</h3>
+<pre id="log"></pre>
+
+<script>
+function log(msg) {
+    document.getElementById('log').textContent += msg + "\n";
+}
+
+function clearLog() {
+    document.getElementById('log').textContent = "";
+}
+
+function sanitizeLine(s) {
+    if (!s) return "";
+    try { s = s.normalize('NFKC'); } catch {}
+    return s
+        .replace(/\uFEFF/g, '')
+        .replace(/[\u200B-\u200D\u2060]/g, '')
+        .replace(/\u00A0/g, ' ')
+        .replace(/[\x00-\x09\x0B-\x1F\x7F-\x9F]/g, '')
+        .trim();
+}
+
+function prepareUrlFromLine(line) {
+    const raw = sanitizeLine(line);
+    if (!raw) return { ok:false, raw, candidate:null };
+
+    if (/^https?:\/\//i.test(raw)) {
+        return { ok:true, raw, candidate: raw };
+    }
+    if (/^www\./i.test(raw)) {
+        return { ok:true, raw, candidate: 'http://' + raw };
+    }
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+/i.test(raw)) {
+        return { ok:true, raw, candidate: 'http://' + raw };
+    }
+    return { ok:false, raw, candidate:null };
+}
+
+function toDomain(candidate) {
+    try {
+        const u = new URL(candidate);
+        let h = (u.hostname || '').toLowerCase();
+        if (h.startsWith('www.')) h = h.slice(4);
+        return h || null;
+    } catch {
+        return null;
+    }
+}
+
+function processFile() {
+    clearLog();
+
+    const domainInput = document.getElementById('domainList').value.trim();
+    if (!domainInput) {
+        alert("Please paste your domain list first.");
+        return;
+    }
+    const domainOrder = domainInput.split(/\r?\n/).map(d => sanitizeLine(d).toLowerCase()).filter(Boolean);
+
+    const file = document.getElementById('fileInput').files[0];
+    if (!file) {
+        alert("Please upload an XLSX file.");
+        return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const sheetName = workbook.SheetNames[0];
+        const sheet = workbook.Sheets[sheetName];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 }); // raw array format
+
+        if (rows.length < 2) {
+            log("No data found in file.");
+            return;
+        }
+
+        // Find target column index
+        const headerRow = rows[0].map(h => (h || "").toString().toLowerCase().trim());
+        const targetCols = ["live link", "submission url", "confirmation link"];
+        let colIndex = -1;
+        for (let target of targetCols) {
+            colIndex = headerRow.indexOf(target);
+            if (colIndex !== -1) break;
+        }
+        if (colIndex === -1) {
+            log("Could not find required column: live link / submission url / confirmation link");
+            return;
+        }
+        log("Found target column at index: " + colIndex);
+
+        // Extract domains from that column
+        const withDomains = rows.slice(1).map(r => {
+            const url = (r[colIndex] || "").toString();
+            const prep = prepareUrlFromLine(url);
+            const domain = (prep.ok && prep.candidate) ? toDomain(prep.candidate) : null;
+            return { row: r, domain: domain };
+        });
+
+        // Separate matched and unmatched
+        const matched = [];
+        const unmatched = [];
+        for (const item of withDomains) {
+            if (domainOrder.includes(item.domain)) {
+                matched.push(item);
+            } else {
+                unmatched.push(item);
+            }
+        }
+
+        // Sort matched according to domain order
+        matched.sort((a, b) => {
+            return domainOrder.indexOf(a.domain) - domainOrder.indexOf(b.domain);
+        });
+
+        // Combine back with optional separator
+        let sorted = [];
+        let firstUnmatchedExcelRow = null;
+        if (document.getElementById('separatorCheck').checked && unmatched.length > 0) {
+            sorted = [...matched, { row: ["--- UNMATCHED DOMAINS START BELOW ---"], domain: null }, ...unmatched];
+            firstUnmatchedExcelRow = matched.length + 2; // +1 header, +1 separator
+        } else {
+            sorted = [...matched, ...unmatched];
+            if (unmatched.length > 0) {
+                firstUnmatchedExcelRow = matched.length + 2; // +1 header
+            }
+        }
+
+        // Rebuild sorted data with header
+        const sortedRows = [rows[0], ...sorted.map(d => d.row)];
+
+        // Create sheet
+        const newSheet = XLSX.utils.aoa_to_sheet(sortedRows);
+
+        // Highlight unmatched rows
+        unmatched.forEach((item, idx) => {
+            let baseIndex = matched.length;
+            if (document.getElementById('separatorCheck').checked) baseIndex += 1; // skip separator
+            const excelRow = baseIndex + idx + 1 + 1; // +1 header, +1 row indexing
+            for (let col = 0; col < item.row.length; col++) {
+                const cellAddress = XLSX.utils.encode_cell({ r: excelRow - 1, c: col });
+                if (!newSheet[cellAddress]) continue;
+                if (!newSheet[cellAddress].s) newSheet[cellAddress].s = {};
+                newSheet[cellAddress].s.fill = { patternType: "solid", fgColor: { rgb: "FFB6B6" } }; // light red
+            }
+        });
+
+        // Style separator row if inserted
+        if (document.getElementById('separatorCheck').checked && unmatched.length > 0) {
+            const sepRowIndex = matched.length + 1; // after header + matched
+            const cellAddress = XLSX.utils.encode_cell({ r: sepRowIndex, c: 0 });
+            if (newSheet[cellAddress]) {
+                if (!newSheet[cellAddress].s) newSheet[cellAddress].s = {};
+                newSheet[cellAddress].s.fill = { patternType: "solid", fgColor: { rgb: "FFF59D" } }; // yellow
+                newSheet[cellAddress].s.font = { bold: true };
+            }
+        }
+
+        const newBook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(newBook, newSheet, "Sorted");
+        XLSX.writeFile(newBook, "sorted.xlsx");
+
+        log("Sorting complete! Download started.");
+        if (firstUnmatchedExcelRow) {
+            log("Unmatched rows start at Excel row: " + firstUnmatchedExcelRow);
+        } else {
+            log("No unmatched rows found.");
+        }
+    };
+    reader.readAsArrayBuffer(file);
+}
+</script>
+
+</body>
+</html>
